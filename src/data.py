@@ -89,10 +89,17 @@ def compute_stats(arrays, max_utts: int = 4000, seed: int = 0):
     return dict(mean=mean.tolist(), std=std.tolist(), n_values_per_channel=int(n), n_utts=min(max_utts, len(idx)))
 
 
+def range_envelope(x):
+    """|analytic signal| along the range axis (axis 1) of a (4, bins, T) profile (SoniGAN's envelope)."""
+    from scipy.signal import hilbert
+    return np.abs(hilbert(x, axis=1)).astype(np.float32)
+
+
 class EchoDataset(Dataset):
-    def __init__(self, rows, arrays, tokenizer, stats, train: bool, aug: dict, targets=None):
+    def __init__(self, rows, arrays, tokenizer, stats, train: bool, aug: dict, targets=None, envelope=False):
         self.rows, self.arrays, self.tok, self.train, self.aug = rows, arrays, tokenizer, train, aug
         self.targets = targets  # None, or a list aligned with rows of (T', D) arrays / None
+        self.envelope = envelope  # True: feed |Hilbert transform along range| of the normalised profile
         self.target_dim = next((t.shape[1] for t in targets if t is not None), 0) if targets else 0
         self.mean = np.asarray(stats["mean"], np.float32)[:, None, None]
         self.std = np.asarray(stats["std"], np.float32)[:, None, None]
@@ -204,6 +211,8 @@ class EchoDataset(Dataset):
                 k = random.randint(0, 1)  # the microphone that is kept; its paths overwrite the other's
                 x[[1 - k, 3 - k]] = x[[k, 2 + k]]
         x = (x - self.mean) / self.std
+        if self.envelope:
+            x = range_envelope(x)
         if self.train:
             x = self._specaug(x)
         text = " ".join(self.rows[j]["text"] for j in ids)

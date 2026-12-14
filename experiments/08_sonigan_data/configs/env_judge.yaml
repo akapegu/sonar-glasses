@@ -1,0 +1,49 @@
+# SoniGAN stage-1 judge: a recognizer that reads envelopes (frozen during GAN training). Sessions 1-140.
+run_name: env_judge
+cache: /workspace/cache/v1
+runs_dir: /workspace/runs
+split: final
+modes: [voiced, silent]
+input: envelope                   # range-axis Hilbert envelope of the normalised profile
+stats_from: /workspace/runs/final_vs_final/stats.json
+
+tokenizer:
+  vocab_size: 1000
+
+model:
+  range_stride: 2
+
+train:
+  epochs: 40
+  batch_size: 16
+  lr: 2.0e-4
+  weight_decay: 1.0e-4
+  warmup_frac: 0.05
+  final_lr_frac: 0.01
+  grad_clip: 5.0
+  amp: bf16
+  seed: 0
+  num_workers: 8
+  stats_max_utts: 4000
+  keep_epochs: []        # weight snapshots for later comparison
+
+aug:
+  concat_p: 0.5
+  concat_max: 3
+  max_frames: 3000
+  concat_consecutive: true          # echoaug
+  concat_gap_max: 200               # echoaug: up to 1 s still pause between joined utterances
+  scale: 0.05                       # echoaug: amplitude x U(0.95, 1.05)
+  shift_p: 0.5                      # echoaug: random time shift ...
+  shift_max: 400                    # ... inside up to 2 s still padding per side
+  range_masks: 2
+  range_mask_max: 16                # aug3
+  time_masks: 10                    # aug3
+  time_mask_max: 40
+
+eval:
+  every: 5
+
+log:
+  backend: mlflow
+  project: sonar-glasses

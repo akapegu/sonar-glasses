@@ -223,7 +223,8 @@ def main():
         sys.exit(f"{len(overlap)} validation sentences also appear in training")
 
     # ---- tokenizer (trained once per split on that split's training transcripts)
-    tok_path = cache / "tokenizers" / f"{cfg['split']}_unigram{cfg['tokenizer']['vocab_size']}.model"
+    tok_path = Path(cfg["tokenizer"]["path"]) if cfg["tokenizer"].get("path") else \
+        cache / "tokenizers" / f"{cfg['split']}_unigram{cfg['tokenizer']['vocab_size']}.model"  # path: reuse a tokenizer (synthetic pretraining)
     if main_proc:
         if not tok_path.exists():
             all_train = load_rows(cache, cfg["split"], "train", ["voiced", "silent"])
@@ -240,6 +241,8 @@ def main():
     log(f"loaded {len(train_rows)} train / {len(val_rows)} val utterances in {time.time() - t0:.0f} s")
 
     stats_path = run_dir / "stats.json"
+    if main_proc and not stats_path.exists() and cfg.get("stats_from"):  # reuse the real data's normalisation
+        shutil.copy(cfg["stats_from"], stats_path)
     if main_proc and not stats_path.exists():
         if cfg.get("normalize", True):
             stats = compute_stats(train_arrays, tc.get("stats_max_utts", 4000), tc["seed"])
@@ -268,7 +271,9 @@ def main():
             f"(voiced {sum(t is not None for t, r in zip(targets, train_rows) if r['mode'] == 'voiced')}, "
             f"silent {sum(t is not None for t, r in zip(targets, train_rows) if r['mode'] == 'silent')}), "
             f"weight {cc.get('weight', 1.0)}, temperature {cc.get('temperature', 0.1)}")
-    train_ds = EchoDataset(train_rows, train_arrays, tok, stats, train=not args.overfit, aug=aug, targets=targets)
+    envelope = cfg.get("input") == "envelope"  # SoniGAN stage-1 judge: a recognizer on range-axis Hilbert envelopes
+    train_ds = EchoDataset(train_rows, train_arrays, tok, stats, train=not args.overfit, aug=aug, targets=targets,
+                           envelope=envelope)
     sampler = BucketBatchSampler([r["n_frames"] for r in train_rows], tc["batch_size"], seed=tc["seed"])
     if ddp:
         sampler = ShardedBatches(sampler, rank, world)
@@ -277,13 +282,16 @@ def main():
                                            pin_memory=device.type == "cuda", persistent_workers=nw > 0)
     val_dl = None
     if val_rows:
-        val_ds = EchoDataset(val_rows, val_arrays, tok, stats, train=False, aug={})
+        val_ds = EchoDataset(val_rows, val_arrays, tok, stats, train=False, aug={}, envelope=envelope)
         val_dl = torch.utils.data.DataLoader(
             val_ds, batch_sampler=BucketBatchSampler([r["n_frames"] for r in val_rows], tc["batch_size"], shuffle=False),
             collate_fn=collate, num_workers=min(nw, 4), pin_memory=device.type == "cuda")
 
     # ---- model / optimiser / schedule
     raw_model = build_model(cfg["model"], tok.n_classes).to(device)
+    if cfg.get("init_from") and not (run_dir / "last.pt").exists():  # fine-tune from another run's weights
+        raw_model.load_state_dict(torch.load(cfg["init_from"], map_location=device, weights_only=False)["model"])
+        log(f"initialised from {cfg['init_from']}")
     model = raw_model
     raw_head = head = None
     if cc:

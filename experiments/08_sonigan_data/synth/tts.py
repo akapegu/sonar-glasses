@@ -53,6 +53,8 @@ def main():
     ap.add_argument("--nshards", type=int, default=1)
     ap.add_argument("--nfe", type=int, default=32)
     ap.add_argument("--limit", type=int, default=0, help="stop after this many sentences (testing)")
+    ap.add_argument("--reverse", action="store_true",
+                    help="work through the shard from its end (a second GPU helping; existing clips are skipped)")
     a = ap.parse_args()
     import soundfile as sf
     from scipy.signal import resample_poly
@@ -71,9 +73,11 @@ def main():
     tts = F5TTS()
     sents = [l.strip() for l in open(a.sentences) if l.strip()]
     idxs = [i for i in range(len(sents)) if i % a.nshards == a.shard]
+    if a.reverse:
+        idxs = idxs[::-1]
     if a.limit:
         idxs = idxs[: a.limit]
-    log = open(out / f"index_{a.shard}.csv", "a", newline="")
+    log = open(out / f"index_{a.shard}{'r' if a.reverse else ''}.csv", "a", newline="")
     w = csv.writer(log)
     for k, i in enumerate(idxs):
         f = out / f"{i:06d}.npy"

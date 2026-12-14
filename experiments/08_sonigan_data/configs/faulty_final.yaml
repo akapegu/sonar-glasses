@@ -1,0 +1,57 @@
+# Final recipe + crossCon + SoniGAN's extra real data (sessions up to 160, channel duplication), trained
+# on sessions 1-160 with a 100-epoch schedule, scored once on test with the last checkpoint.
+run_name: final_ccf
+cache: /workspace/cache/v1
+runs_dir: /workspace/runs
+split: final
+modes: [voiced, silent]
+train_sessions_to: 160           # SoniGAN: + training sessions 141-160 (20 silent and 11 voiced with a faulty mic)
+
+tokenizer:
+  vocab_size: 1000
+
+model:
+  range_stride: 2
+
+train:
+  epochs: 100                      # 100-epoch schedule (warm-up and decay compressed), not a cut 200
+  batch_size: 16
+  lr: 2.0e-4
+  weight_decay: 1.0e-4
+  warmup_frac: 0.05
+  final_lr_frac: 0.01
+  grad_clip: 5.0
+  amp: bf16
+  seed: 0
+  num_workers: 8
+  stats_max_utts: 4000
+  keep_epochs: [49, 79]        # weight snapshots for later comparison
+
+aug:
+  concat_p: 0.5
+  concat_max: 3
+  max_frames: 3000
+  concat_consecutive: true          # echoaug
+  concat_gap_max: 200               # echoaug: up to 1 s still pause between joined utterances
+  scale: 0.05                       # echoaug: amplitude x U(0.95, 1.05)
+  shift_p: 0.5                      # echoaug: random time shift ...
+  shift_max: 400                    # ... inside up to 2 s still padding per side
+  range_masks: 2
+  range_mask_max: 16                # aug3
+  time_masks: 10                    # aug3
+  time_mask_max: 40
+  channel_dup_p: 0.15               # SoniGAN: copy one microphone's paths over the other's
+
+crosscon:                         # step 5b: InfoNCE to HuBERT-base layer-9 features (make_targets.py)
+  dir: /workspace/cache/crosscon_h9_final_s160
+  weight: 1.0
+  temperature: 0.1
+  proj_dim: 256
+  max_pairs: 2048
+
+eval:
+  every: 5
+
+log:
+  backend: mlflow
+  project: sonar-glasses

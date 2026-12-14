@@ -13,6 +13,8 @@
     concat_gap_max: still gap of 0..N frames between joined utterances
     scale: multiply the sample by U(1 - scale, 1 + scale)
     shift_p / shift_max: with prob shift_p pad 0..shift_max still frames on each side
+  SoniGAN option: channel_dup_p: with that probability per utterance, copy one microphone's two
+    paths over the other's (channels are s0m0, s0m1, s1m0, s1m1), as in the faulty-mic sessions
 - crossCon targets (step 5b, optional): one speech-feature vector per CTC output step for each
   training row; the augmentations' concatenation, gaps and shift padding are tracked so each output
   step of the final sample gets the target of the frame at its centre (none in gaps / padding)
@@ -198,6 +200,9 @@ class EchoDataset(Dataset):
             if s:
                 x *= random.uniform(1 - s, 1 + s)
             x, left = self._shift_pad(x)  # still padding is raw 0 (no motion), normalised like the rest
+            if random.random() < self.aug.get("channel_dup_p", 0.0):  # SoniGAN: simulate a dead microphone
+                k = random.randint(0, 1)  # the microphone that is kept; its paths overwrite the other's
+                x[[1 - k, 3 - k]] = x[[k, 2 + k]]
         x = (x - self.mean) / self.std
         if self.train:
             x = self._specaug(x)

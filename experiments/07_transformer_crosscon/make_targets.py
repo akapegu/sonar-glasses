@@ -111,11 +111,13 @@ def main():
     ap.add_argument("--align-run", required=True)
     ap.add_argument("--split", default="dev", choices=["dev", "final"])
     ap.add_argument("--layer", type=int, default=9)
+    ap.add_argument("--sessions-to", type=int, default=0, help="also the unused training sessions up to N (e.g. 160)")
     a = ap.parse_args()
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     rows = [r for r in csv.DictReader(open(Path(a.cache) / "manifest.csv")) if r["path"]]
     key = f"{a.split}_split"
-    train = [r for r in rows if r[key] == "train"]
+    train = [r for r in rows if r[key] == "train" or
+             (a.sessions_to and r[key] == "unused" and r["part"] == "train" and int(r["session"]) <= a.sessions_to)]
     voiced = [r for r in train if r["mode"] == "voiced"]
     silent = [r for r in train if r["mode"] == "silent"]
     print(f"{len(voiced)} voiced and {len(silent)} silent training utterances ({a.split} split)", flush=True)

@@ -199,6 +199,12 @@ def main():
 
     # ---- data
     train_rows = load_rows(cache, cfg["split"], "train", cfg["modes"])
+    if cfg.get("train_sessions_to"):  # SoniGAN: also train on the unused sessions up to N (141-160 incl. faulty mic)
+        extra = [r for r in load_rows(cache, cfg["split"], "unused", cfg["modes"])
+                 if r["part"] == "train" and r["session"] <= int(cfg["train_sessions_to"])]
+        train_rows = sorted(train_rows + extra, key=lambda r: (r["mode"], r["session"], r["utt_id"]))
+        print(f"added {len(extra)} utterances from training sessions up to {cfg['train_sessions_to']} "
+              f"({sum(r['faulty_session'] == '1' for r in extra)} from faulty-mic sessions)", flush=True)
     if args.smoke:
         keep = sorted({r["session"] for r in train_rows})[: args.smoke]
         train_rows = [r for r in train_rows if r["session"] in keep]

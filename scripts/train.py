@@ -39,7 +39,7 @@ sys.path.insert(0, str(ROOT / "src"))
 from data import (BucketBatchSampler, EchoDataset, collate, compute_stats, load_rows,  # noqa: E402
                   preload, save_json)
 from decode import Tokenizer, greedy_decode, train_tokenizer, wer  # noqa: E402
-from model import CrossConHead, ResNet34CTC, build_model  # noqa: E402
+from model import CrossConHead, PhonemeHead, ResNet34CTC, build_model  # noqa: E402
 from tracking import Tracker  # noqa: E402
 
 
@@ -271,9 +271,16 @@ def main():
             f"(voiced {sum(t is not None for t, r in zip(targets, train_rows) if r['mode'] == 'voiced')}, "
             f"silent {sum(t is not None for t, r in zip(targets, train_rows) if r['mode'] == 'silent')}), "
             f"weight {cc.get('weight', 1.0)}, temperature {cc.get('temperature', 0.1)}")
+    pc = cfg.get("phoneme")  # experiments/09: auxiliary phoneme CTC on stage-3 features
+    phonemizer = None
+    if pc:
+        from phonemes import N_PHONE_CLASSES, Phonemizer
+        assert cfg["model"].get("arch", "resnet34") == "resnet34", "phoneme head: ResNet-34 only"
+        phonemizer = Phonemizer(sorted({w for r in train_rows for w in r["text"].lower().split()}))
+        log(f"phoneme CTC: weight {pc.get('weight', 0.3)}, {len(phonemizer.cache)} training words converted")
     envelope = cfg.get("input") == "envelope"  # SoniGAN stage-1 judge: a recognizer on range-axis Hilbert envelopes
     train_ds = EchoDataset(train_rows, train_arrays, tok, stats, train=not args.overfit, aug=aug, targets=targets,
-                           envelope=envelope)
+                           envelope=envelope, phonemes=phonemizer)
     sampler = BucketBatchSampler([r["n_frames"] for r in train_rows], tc["batch_size"], seed=tc["seed"])
     if ddp:
         sampler = ShardedBatches(sampler, rank, world)
@@ -298,7 +305,12 @@ def main():
         raw_head = CrossConHead(raw_model.fc.in_features, train_ds.target_dim, cc.get("proj_dim", 256),
                                 cc.get("temperature", 0.1)).to(device)
         head = raw_head
-    params = list(raw_model.parameters()) + (list(raw_head.parameters()) if raw_head else [])
+    raw_ph = ph_head = None
+    if pc:
+        raw_ph = PhonemeHead(raw_model.encoder[6][0].conv1.in_channels, N_PHONE_CLASSES).to(device)
+        ph_head = raw_ph
+    params = list(raw_model.parameters()) + (list(raw_head.parameters()) if raw_head else []) \
+        + (list(raw_ph.parameters()) if raw_ph else [])
     opt_cls = torch.optim.AdamW if tc.get("optimizer", "adam") == "adamw" else torch.optim.Adam
     opt = opt_cls(params, lr=tc["lr"], weight_decay=tc["weight_decay"])
     total_steps = tc["epochs"] * len(sampler)
@@ -315,6 +327,8 @@ def main():
         raw_model.load_state_dict(ck["model"])
         if raw_head is not None and "cc_head" in ck:
             raw_head.load_state_dict(ck["cc_head"])
+        if raw_ph is not None and "ph_head" in ck:
+            raw_ph.load_state_dict(ck["ph_head"])
         opt.load_state_dict(ck["opt"])
         sched.load_state_dict(ck["sched"])
         scaler.load_state_dict(ck["scaler"])
@@ -326,6 +340,9 @@ def main():
         if raw_head is not None:
             head = torch.nn.parallel.DistributedDataParallel(
                 raw_head, device_ids=[device.index] if device.type == "cuda" else None)
+        if raw_ph is not None:
+            ph_head = torch.nn.parallel.DistributedDataParallel(
+                raw_ph, device_ids=[device.index] if device.type == "cuda" else None)
         # different augmentation randomness per rank (DataLoader workers seed from torch's RNG)
         random.seed(tc["seed"] + rank)
         torch.manual_seed(tc["seed"] + rank)
@@ -352,17 +369,19 @@ def main():
     for epoch in range(start_epoch, tc["epochs"]):
         sampler.set_epoch(epoch)
         t_ep, loss_sum, n_batches, frames = time.time(), 0.0, 0, 0
-        nce_sum = 0.0
+        nce_sum = ph_sum = 0.0
         if device.type == "cuda":
             torch.cuda.reset_peak_memory_stats()
         for batch in train_dl:
             x, lens, y, ylens = batch[:4]
             x = x.to(device, non_blocking=True)
             with torch.autocast(device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
-                if head is not None:
-                    lp, hid = model(x, lens, return_hidden=True)
-                else:
-                    lp = model(x, lens)
+                outs = model(x, lens, return_hidden=head is not None, return_mid=ph_head is not None)
+                if not isinstance(outs, tuple):
+                    outs = (outs,)
+                lp = outs[0]
+                hid = outs[1] if head is not None else None
+                mid = outs[-1] if ph_head is not None else None
             out_lens = ResNet34CTC.out_lengths(lens).to(device)
             local_sum = ctc_sum_per_sample(lp, out_lens, y.to(device), ylens.to(device), device)
             n_global = all_sum(len(lens))[0]
@@ -374,6 +393,12 @@ def main():
                               cc.get("max_pairs", 2048))
                 nce_sum += float(nce.detach())
                 loss = loss + cc.get("weight", 1.0) * nce
+            if ph_head is not None:  # auxiliary phoneme CTC (25 Hz); same global-batch scaling as the main CTC
+                plp = ph_head(mid)
+                ph_local = ctc_sum_per_sample(plp, ResNet34CTC.mid_lengths(lens).to(device), batch[8].to(device),
+                                              batch[9].to(device), device)
+                ph_sum += float(ph_local.detach()) / len(lens)
+                loss = loss + pc.get("weight", 0.3) * ph_local * (world / n_global)
             opt.zero_grad(set_to_none=True)
             scaler.scale(loss).backward()
             scaler.unscale_(opt)
@@ -382,7 +407,7 @@ def main():
             scaler.update()
             sched.step()
             step += 1
-            batch_loss = (float(loss.detach()) - (cc.get("weight", 1.0) * float(nce.detach()) if head is not None else 0.0)) / world  # CTC part: this rank's share of the global mean loss
+            batch_loss = float(local_sum.detach()) / n_global  # CTC part: this rank's share of the global mean loss  # CTC part: this rank's share of the global mean loss
             loss_sum += batch_loss
             n_batches += 1
             frames += int(lens.sum())
@@ -395,6 +420,8 @@ def main():
         loss_sum, frames = all_sum(loss_sum, frames)
         metrics = {"epoch": epoch, "train/loss_epoch": loss_sum / max(n_batches, 1), "train/lr": sched.get_last_lr()[0],
                    "time/epoch_s": ep_time, "train/frames_per_s": frames / ep_time}
+        if ph_head is not None:
+            metrics["train/phoneme_epoch"] = all_sum(ph_sum)[0] / world / max(n_batches, 1)
         if head is not None:
             metrics["train/crosscon_epoch"] = all_sum(nce_sum)[0] / world / max(n_batches, 1)
         if device.type == "cuda":
@@ -419,6 +446,8 @@ def main():
                   epoch=epoch, step=step, best=best, run_id=tracker.run_id, cfg=cfg, n_classes=tok.n_classes)
         if raw_head is not None:
             ck["cc_head"] = raw_head.state_dict()
+        if raw_ph is not None:
+            ck["ph_head"] = raw_ph.state_dict()
         if is_eval and metrics["val/wer_mean"] < best:
             best = metrics["val/wer_mean"]
             ck["best"] = best

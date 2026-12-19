@@ -42,11 +42,27 @@ class ResNet34CTC(nn.Module):
             out = torch.div(out + 1, 2, rounding_mode="floor")
         return out
 
-    def forward(self, x: torch.Tensor, lengths=None, return_hidden=False):  # lengths unused (convolutions only)
-        h = self.encoder(x)              # (B, 512, F', T')
+    @staticmethod
+    def mid_lengths(lengths: torch.Tensor) -> torch.Tensor:
+        """Output length after stage 3 (three stride-2 stages: 8x downsampling, 25 Hz)."""
+        out = lengths.clone()
+        for _ in range(3):
+            out = torch.div(out + 1, 2, rounding_mode="floor")
+        return out
+
+    def forward(self, x: torch.Tensor, lengths=None, return_hidden=False, return_mid=False):  # lengths unused
+        if return_mid:  # stage-3 features (B, T'', 256) for an intermediate head (auxiliary phoneme CTC)
+            m = self.encoder[:6](x)
+            h = self.encoder[6](m)
+            mid = m.mean(dim=2).transpose(1, 2)
+        else:
+            h = self.encoder(x)          # (B, 512, F', T')
         h = h.mean(dim=2).transpose(1, 2)  # (B, T', 512)
         lp = F.log_softmax(self.fc(h).float(), dim=-1)  # (B, T', n_classes), fp32 for CTC
-        return (lp, h) if return_hidden else lp
+        out = (lp, h) if return_hidden else (lp,)
+        if return_mid:
+            out += (mid,)
+        return out if len(out) > 1 else lp
 
 
 # ---- step 5a: ResNet-18 front end + Transformer encoder ------------------------------------------
@@ -150,3 +166,15 @@ class CrossConHead(nn.Module):
         logits = ze @ zs.T / self.t
         ar = torch.arange(n, device=e.device)
         return (F.cross_entropy(logits, ar) + F.cross_entropy(logits.T, ar)) / 2, n
+
+
+class PhonemeHead(nn.Module):
+    """Auxiliary phoneme CTC (experiments/09_phoneme_ctc): a linear layer on stage-3 features at
+    25 Hz (phonemes come at ~10/s, too close to the 12.5 Hz final rate for CTC). Training only."""
+
+    def __init__(self, in_dim=256, n_classes=40):
+        super().__init__()
+        self.fc = nn.Linear(in_dim, n_classes)
+
+    def forward(self, mid):
+        return F.log_softmax(self.fc(mid).float(), dim=-1)

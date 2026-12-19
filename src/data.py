@@ -96,8 +96,10 @@ def range_envelope(x):
 
 
 class EchoDataset(Dataset):
-    def __init__(self, rows, arrays, tokenizer, stats, train: bool, aug: dict, targets=None, envelope=False):
+    def __init__(self, rows, arrays, tokenizer, stats, train: bool, aug: dict, targets=None, envelope=False,
+                 phonemes=None):
         self.rows, self.arrays, self.tok, self.train, self.aug = rows, arrays, tokenizer, train, aug
+        self.phonemes = phonemes  # None, or text -> list of phoneme ids (auxiliary phoneme CTC)
         self.targets = targets  # None, or a list aligned with rows of (T', D) arrays / None
         self.envelope = envelope  # True: feed |Hilbert transform along range| of the normalised profile
         self.target_dim = next((t.shape[1] for t in targets if t is not None), 0) if targets else 0
@@ -218,13 +220,15 @@ class EchoDataset(Dataset):
         text = " ".join(self.rows[j]["text"] for j in ids)
         y = self.tok.encode(text)
         item = (torch.from_numpy(x), torch.tensor(y, dtype=torch.long), text, self.rows[i]["mode"])
-        if self.targets is not None:
-            item += (self._target_track(ids, gaps, left, x.shape[2]),)
+        if self.targets is not None or self.phonemes is not None:
+            item += (self._target_track(ids, gaps, left, x.shape[2]) if self.targets is not None else None,
+                     torch.tensor(self.phonemes(text), dtype=torch.long) if self.phonemes is not None else None)
         return item
 
 
 def collate(batch):
-    """-> x, lengths, targets, target_lengths, texts, modes [, crossCon targets (B, T', D), valid (B, T')]"""
+    """-> x, lengths, targets, target_lengths, texts, modes
+    [, crossCon targets (B, T', D) | None, valid (B, T') | None, phonemes (sum L) | None, phoneme lengths | None]"""
     xs, ys, texts, modes = zip(*[b[:4] for b in batch])
     lengths = torch.tensor([x.shape[2] for x in xs], dtype=torch.long)
     out = torch.zeros(len(xs), xs[0].shape[0], xs[0].shape[1], int(lengths.max()))
@@ -232,7 +236,10 @@ def collate(batch):
         out[b, :, :, : x.shape[2]] = x
     targets = torch.cat(ys)
     target_lengths = torch.tensor([len(y) for y in ys], dtype=torch.long)
-    if len(batch[0]) == 5:
+    if len(batch[0]) == 4:
+        return out, lengths, targets, target_lengths, list(texts), list(modes)
+    tgt = valid = ph = ph_lens = None
+    if batch[0][4] is not None:
         tr = [b[4] for b in batch]
         n_out = max(t.shape[0] for t, _ in tr)
         tgt = torch.zeros(len(tr), n_out, tr[0][0].shape[1], dtype=torch.float16)
@@ -240,8 +247,10 @@ def collate(batch):
         for b, (t, v) in enumerate(tr):
             tgt[b, : t.shape[0]] = t
             valid[b, : v.shape[0]] = v
-        return out, lengths, targets, target_lengths, list(texts), list(modes), tgt, valid
-    return out, lengths, targets, target_lengths, list(texts), list(modes)
+    if batch[0][5] is not None:
+        ph = torch.cat([b[5] for b in batch])
+        ph_lens = torch.tensor([len(b[5]) for b in batch], dtype=torch.long)
+    return out, lengths, targets, target_lengths, list(texts), list(modes), tgt, valid, ph, ph_lens
 
 
 class BucketBatchSampler(torch.utils.data.Sampler):
